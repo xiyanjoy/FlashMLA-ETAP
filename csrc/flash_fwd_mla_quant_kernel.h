@@ -23,8 +23,10 @@ constexpr auto getSmemLayoutK() {
         return GMMA::Layout_K_SW128_Atom<PrecType>{};
     } else if constexpr (headSizeBytes % 64 == 0 && headSizeBytes2 % 64 == 0) {
         return GMMA::Layout_K_SW64_Atom<PrecType>{};
-    } else {
+    } else if constexpr (headSizeBytes % 32 == 0 && headSizeBytes2 % 32 == 0) {
         return GMMA::Layout_K_SW32_Atom<PrecType>{};
+    } else {
+        return GMMA::Layout_K_INTER_Atom<PrecType>{};
     }
 }
 
@@ -47,7 +49,7 @@ struct Flash_fwd_kernel_traits_mla {
     static_assert(kHeadDimV % 32 == 0);
     static_assert(kHeadDimV <= kHeadDim);
     static constexpr int kBlockKSmem = kHeadDim % 64 == 0 ? 64 : 32;
-    static constexpr int kSwizzle = kBlockKSmem == 32 ? 2 : 3;
+    // static constexpr int kSwizzle = kBlockKSmem == 32 ? 2 : 3;
 
     // static constexpr int kBlockKSmem = 16;
     // // static constexpr int kBlockKSmem = 8;
@@ -76,11 +78,11 @@ struct Flash_fwd_kernel_traits_mla {
             Shape<Int<kBlockM>, Int<kHeadDim>>{}));
 
     using SmemLayoutK = decltype(tile_to_shape(
-            getSmemLayoutK<Element, kHeadDim, kHeadDimV>(),
+            getSmemLayoutK<Element, 8, 8>(),
             Shape<Int<kBlockN>, Int<kHeadDim>>{}));
 
     using SmemLayoutV = decltype(tile_to_shape(
-            getSmemLayoutK<Element, kHeadDim, kHeadDimV>(),
+            getSmemLayoutK<Element, 8, 8>(),
             Shape<Int<kBlockN>, Int<kHeadDimV>>{}));
     using SmemLayoutVtransposed = decltype(composition(SmemLayoutV{}, make_layout(Shape<Int<kHeadDimV>, Int<kBlockN>>{}, GenRowMajor{})));
 
@@ -114,17 +116,17 @@ struct Flash_fwd_kernel_traits_mla {
     using SmemCopyAtomO = Copy_Atom<SM90_U32x4_STSM_N, Element>;
     using SmemCopyAtomOaccum = Copy_Atom<AutoVectorizingCopyWithAssumedAlignment<128>, ElementAccum>;
 
-    // 16 / 2 = 8
+    // 16 / 2 = 8 elements
     static constexpr int kGmemElemsPerLoad = sizeof(cute::uint128_t) / sizeof(Element);
     static_assert(kHeadDim % kGmemElemsPerLoad == 0, "kHeadDim must be a multiple of kGmemElemsPerLoad");
-    // 16(一组) / 8 = 2, 一个线程读取2组
+    // 64 / 8 = 8 threads
     static constexpr int kGmemThreadsPerRow = kBlockKSmem / kGmemElemsPerLoad;
     using Gmem_copy_struct = SM80_CP_ASYNC_CACHEGLOBAL<cute::uint128_t>;
     static constexpr int kNThreadsLoad = kNThreads - kNThreadsS;
     static_assert(kNThreadsLoad % kGmemThreadsPerRow == 0, "kNThreads must be a multiple of kGmemThreadsPerRow");
 
     using GmemLayoutAtom = Layout<
-            // <128 / 2 = 64, 2>
+            // <128 / 8 = 16, 8>
             Shape<Int<kNThreadsLoad / kGmemThreadsPerRow>, Int<kGmemThreadsPerRow>>,
             Stride<Int<kGmemThreadsPerRow>, _1>>;
     using GmemTiledCopy = decltype(make_tiled_copy(
