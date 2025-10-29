@@ -39,6 +39,8 @@ struct Flash_fwd_kernel_traits_mla {
 
     static constexpr int kNWarps = kNWarps_;
     static constexpr int kNThreads = kNWarps * 32;
+    static constexpr int kNThreadsP = 128;  // producer
+    static constexpr int kNThreadsC = kNThreads - kNThreadsP;  // consumer
     static constexpr int kNWarpsS = 4;
     static constexpr int kNThreadsS = kNWarpsS * 32;
 
@@ -68,7 +70,7 @@ struct Flash_fwd_kernel_traits_mla {
                     GMMA::Major::K, GMMA::Major::K>(),
             Layout<Shape<Int<kNWarpsS / 4>, _1, _1>>{}));
 
-    static constexpr int AtomLayoutNO = kNThreads / kNThreadsS;
+    static constexpr int AtomLayoutNO = kNThreadsC / kNThreadsS;
     using TiledMmaO = decltype(make_tiled_mma(
             cute::GMMA::ss_op_selector<Element, Element, ElementAccum, Shape<Int<kHeadDimV / AtomLayoutNO>, Int<kBlockM>, Int<kBlockN>>,
                     GMMA::Major::MN, GMMA::Major::MN>(),
@@ -132,7 +134,7 @@ struct Flash_fwd_kernel_traits_mla {
     using Gmem_copy_struct = SM80_CP_ASYNC_CACHEGLOBAL<cute::uint128_t>;
 
     // 128 threads
-    static constexpr int kNThreadsLoad = kNThreads - kNThreadsS;
+    static constexpr int kNThreadsLoad = kNThreadsP;
     static_assert(kNThreadsLoad % kGmemThreadsPerRow == 0 && kNThreadsLoad % kGmemNopeThreadsPerRow == 0, "kNThreads must be a multiple of kGmemThreadsPerRow");
 
     // for q
@@ -209,6 +211,7 @@ __forceinline__ __device__ void store(const Flash_fwd_mla_params &params, const 
     constexpr int kHeadDimV = Kernel_traits::kHeadDimV;
     constexpr int kNThreadsS = Kernel_traits::kNThreadsS;
     constexpr int kNThreads = Kernel_traits::kNThreads;
+    constexpr int kNThreadsC = Kernel_traits::kNThreadsC;
     using Element = typename Kernel_traits::Element;
     using ElementAccum = typename Kernel_traits::ElementAccum;
     using index_t = typename Kernel_traits::index_t;
@@ -256,7 +259,7 @@ __forceinline__ __device__ void store(const Flash_fwd_mla_params &params, const 
     // How to transpose the result?
     cute::copy(smem_tiled_copy_Oaccum, taccOrOaccum, taccOsOaccum);
 
-    for(int idx = tidx; idx < size(sOaccum); idx += kNThreads) {
+    for(int idx = tidx; idx < size(sOaccum); idx += kNThreadsC) {
         int i = idx / kBlockM;
         int j = idx % kBlockM;
         sOaccum(j, i) = sOaccumTranspose(i, j);
@@ -324,8 +327,10 @@ __forceinline__ __device__ void compute_attn_1rowblock_splitkv_mla(const Flash_f
     constexpr int kHeadDim = Kernel_traits::kHeadDim;
     constexpr int kHeadDimV = Kernel_traits::kHeadDimV;
     constexpr int kNThreads = Kernel_traits::kNThreads;
+    constexpr int kNThreadsP = Kernel_traits::kNThreadsP;
+    constexpr int kNThreadsC = Kernel_traits::kNThreadsC;
     constexpr int kNThreadsS = Kernel_traits::kNThreadsS;
-    static_assert(kNThreads == 256 and kNThreadsS == 128);
+    static_assert(kNThreads == 3 * 128 and kNThreadsS == 128);
     constexpr int groupSize = Kernel_traits::groupSize;
     using Element = typename Kernel_traits::Element;
     using ElementK = typename Kernel_traits::ElementK;
@@ -344,7 +349,6 @@ __forceinline__ __device__ void compute_attn_1rowblock_splitkv_mla(const Flash_f
     Tensor sPPOrigin = make_tensor(make_smem_ptr(shared_storage.smem_p.data()), typename Kernel_traits::SmemLayoutPOrigin{}); // kBlockN, kBlockM
 
     Tensor sPP = make_tensor(make_smem_ptr(shared_storage.smem_p.data()), typename Kernel_traits::SmemLayoutPP{});
-    Tensor tPsP = sP(_, tidx % kNThreadsS, _, _);
     Tensor sScale_o = make_tensor(make_smem_ptr(shared_storage.smem_scale.data()), typename Kernel_traits::SmemLayoutRow{});
     Tensor tScale_osScale_o = sScale_o(_, tidx % kNThreadsS);
     Tensor sRow_max = make_tensor(make_smem_ptr(shared_storage.smem_max.data()), typename Kernel_traits::SmemLayoutRow{});
@@ -353,7 +357,7 @@ __forceinline__ __device__ void compute_attn_1rowblock_splitkv_mla(const Flash_f
     Tensor tRow_sumsRow_sum = sRow_sum(_, tidx % kNThreadsS);
 
     typename Kernel_traits::TiledMmaO tiled_mma_o;
-    auto thr_mma_o = tiled_mma_o.get_thread_slice(tidx);
+    auto thr_mma_o = tiled_mma_o.get_thread_slice(tidx % kNThreadsC);
     Tensor tOrVt = thr_mma_o.partition_fragment_A(sVt);                // (MMA, MMA_K,MMA_N)
     Tensor tOrO = partition_fragment_C(tiled_mma_o, Shape<Int<kHeadDimV>, Int<kBlockM>>{});  // ((MMA=4, X), MMA_M, MMA_N=1)
     clear(tOrO);
@@ -423,7 +427,7 @@ __forceinline__ __device__ void compute_attn_1rowblock_splitkv_mla(const Flash_f
             cute::copy(scale_o, tScale_osScale_o);
             cutlass::arch::fence_view_async_shared();
 
-            cutlass::arch::NamedBarrier::arrive(kNThreads, static_cast<int>(NamedBarriers::SReady));
+            cutlass::arch::NamedBarrier::arrive(kNThreadsC, static_cast<int>(NamedBarriers::SReady));
 
             flash::rescale_o(tOrO, scale_o);
 
@@ -438,8 +442,8 @@ __forceinline__ __device__ void compute_attn_1rowblock_splitkv_mla(const Flash_f
 
         cute::copy(softmax.row_max, tRow_maxsRow_max);
         cute::copy(softmax.row_sum, tRow_sumsRow_sum);
-        cutlass::arch::NamedBarrier::arrive(kNThreads, static_cast<int>(NamedBarriers::SoftmaxReady));
-    } else {
+        cutlass::arch::NamedBarrier::arrive(kNThreadsC, static_cast<int>(NamedBarriers::SoftmaxReady));
+    } else if (warp_group_idx == 1) {
         const int *block_table = params.block_table + bidb * params.block_table_batch_stride;
         int cur_block_table = __ldg(&block_table[n_block]);
 
@@ -448,7 +452,7 @@ __forceinline__ __device__ void compute_attn_1rowblock_splitkv_mla(const Flash_f
                                 Shape<Int<kBlockM>, Int<kHeadDim>>{},
                                 make_stride(params.q_row_stride, _1{}));
         typename Kernel_traits::GmemTiledCopy gmem_tiled_copy_Q;
-        auto gmem_thr_copy_Q = gmem_tiled_copy_Q.get_thread_slice(tidx - kNThreadsS);
+        auto gmem_thr_copy_Q = gmem_tiled_copy_Q.get_thread_slice(tidx_in_wrapgroup);
         Tensor tQgQ = gmem_thr_copy_Q.partition_S(gQ);
         Tensor tQsQ = gmem_thr_copy_Q.partition_D(sQ);
         Tensor cQ = make_identity_tensor(make_shape(size<0>(sQ), size<1>(sQ)));  // (BLK_M,BLK_K) -> (blk_m,blk_k)
@@ -471,8 +475,8 @@ __forceinline__ __device__ void compute_attn_1rowblock_splitkv_mla(const Flash_f
                                      make_stride(params.k_row_stride, _1{}));
         typename Kernel_traits::GmemNopeTiledCopy gmem_nope_tiled_copy_K;
         typename Kernel_traits::GmemRopeTiledCopy gmem_rope_tiled_copy_K;
-        auto gmem_nope_thr_copy_K = gmem_nope_tiled_copy_K.get_thread_slice(tidx - kNThreadsS);
-        auto gmem_rope_thr_copy_K = gmem_rope_tiled_copy_K.get_thread_slice(tidx - kNThreadsS);
+        auto gmem_nope_thr_copy_K = gmem_nope_tiled_copy_K.get_thread_slice(tidx_in_wrapgroup);
+        auto gmem_rope_thr_copy_K = gmem_rope_tiled_copy_K.get_thread_slice(tidx_in_wrapgroup);
 
         Tensor tKgK_nope = gmem_nope_thr_copy_K.partition_S(gK_nope);
         Tensor tKgK_rope = gmem_rope_thr_copy_K.partition_S(gK_rope);
@@ -527,7 +531,7 @@ __forceinline__ __device__ void compute_attn_1rowblock_splitkv_mla(const Flash_f
                     offset_k, tidx_in_wrapgroup);
             }
 
-            cutlass::arch::NamedBarrier::sync(kNThreads, static_cast<int>(NamedBarriers::SReady));
+            cutlass::arch::NamedBarrier::sync(kNThreadsC, static_cast<int>(NamedBarriers::SReady));
 
             Tensor scale_o = make_tensor<float>(Shape<_4>{});
             cute::copy(tScale_osScale_o, scale_o);
@@ -557,9 +561,14 @@ __forceinline__ __device__ void compute_attn_1rowblock_splitkv_mla(const Flash_f
             }
         }
 
-        cutlass::arch::NamedBarrier::sync(kNThreads, static_cast<int>(NamedBarriers::SoftmaxReady));
+        cutlass::arch::NamedBarrier::sync(kNThreadsC, static_cast<int>(NamedBarriers::SoftmaxReady));
         cute::copy(tRow_maxsRow_max, softmax.row_max);
         cute::copy(tRow_sumsRow_sum, softmax.row_sum);
+    } else {
+        for (; n_block >= n_block_min; --n_block) {
+            __syncthreads();
+        }
+        return;
     }
 
     if (NoSplit)
@@ -723,7 +732,7 @@ void run_mha_fwd_splitkv_mla_quant(Flash_fwd_mla_params &params, cudaStream_t st
     FLASH_ASSERT(params.k_ptr == params.v_ptr);  // Shared_KV
     // using Kernel_traits = Flash_fwd_kernel_traits_mla<576, 64, 64, 8, T, 512>;
     // using Kernel_traits = Flash_fwd_kernel_traits_mla<576, 16, 64, 8, T, 512>;
-    using Kernel_traits = Flash_fwd_kernel_traits_mla<576, 16, 64, 8, T, cutlass::float_e4m3_t, 512>;
+    using Kernel_traits = Flash_fwd_kernel_traits_mla<576, 16, 64, 3*4, T, cutlass::float_e4m3_t, 512>;
     // using Kernel_traits = Flash_fwd_kernel_traits_mla<576, 64, 64, 8, T, 512>;
     run_flash_splitkv_fwd_mla<Kernel_traits, flash::SharedStorageMLA<Kernel_traits>>(params, stream);
 }
