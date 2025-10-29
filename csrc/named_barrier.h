@@ -10,6 +10,7 @@ namespace flash {
 enum class NamedBarriers {
     SReady = 1,
     SoftmaxReady = 2,
+    ReduceReady = 3,
 };
 
 } // flash

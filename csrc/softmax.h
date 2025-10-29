@@ -118,7 +118,7 @@ __device__ __forceinline__ float group_4x8_4_max(Tensor<Engine1, Layout1> &max) 
             shared_max[warp_id][col * query_size + mi] = max(mi);
         }
     }
-    __syncthreads();
+    cutlass::arch::NamedBarrier::sync(128, static_cast<int>(NamedBarriers::ReduceReady));
 
     for (int mi = 0; mi < query_size; mi++) {
         for (int r = 0; r < 4; r++) {
@@ -298,8 +298,6 @@ struct Softmax {
 
     template<bool Is_dropout=false, bool Split=false, typename Tensor0>
     __forceinline__ __device__ TensorT normalize_softmax_lse(Tensor0 &acc_o, float softmax_scale, float rp_dropout=1.0) {
-        SumOp<float> sum_op;
-        // quad_allreduce_(row_sum, row_sum, sum_op);
         reduce_group_4x8_4_sum(row_sum);
 
         TensorT lse = make_fragment_like(row_sum);

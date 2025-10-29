@@ -527,8 +527,6 @@ __forceinline__ __device__ void compute_attn_1rowblock_splitkv_mla(const Flash_f
                     offset_k, tidx_in_wrapgroup);
             }
 
-            // sync with the __syncthreads() in softmax
-            __syncthreads();
             cutlass::arch::NamedBarrier::sync(kNThreads, static_cast<int>(NamedBarriers::SReady));
 
             Tensor scale_o = make_tensor<float>(Shape<_4>{});
