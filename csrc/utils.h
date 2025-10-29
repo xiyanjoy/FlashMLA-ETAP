@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 
+#include <cuda_fp8.h>
 #include <cuda_bf16.h>
 
 #include <cute/tensor.hpp>
@@ -14,6 +15,92 @@
 #include <cutlass/cutlass.h>
 #include <cutlass/numeric_conversion.h>
 #include <cutlass/numeric_types.h>
+
+
+struct fp8x8 {
+    __nv_fp8x4_e4m3 lo;
+    __nv_fp8x4_e4m3 hi;
+};
+
+struct fp8x16 {
+    fp8x8 lo;
+    fp8x8 hi;
+};
+
+struct bf16x8 {
+    __nv_bfloat162 a, b, c, d;
+};
+
+__device__ __forceinline__
+bf16x8 cvt_fp8x8_bf16x8(const fp8x8 &inputs, const float &scale) {
+    __nv_bfloat162 scale_bf162 = __float2bfloat162_rn(scale);
+
+    #define DEQUANT_FP8x4(OUTPUT_BF16_LO, OUTPUT_BF16_HI, FP8x4) \
+    { \
+        float4 fp32x4 = (float4)(FP8x4); \
+        OUTPUT_BF16_LO = __float22bfloat162_rn({fp32x4.x, fp32x4.y})*scale_bf162; \
+        OUTPUT_BF16_HI = __float22bfloat162_rn({fp32x4.z, fp32x4.w})*scale_bf162; \
+    }
+
+    bf16x8 result;
+    DEQUANT_FP8x4(result.a, result.b, inputs.lo);
+    DEQUANT_FP8x4(result.c, result.d, inputs.hi);
+
+    return result;
+}
+
+enum class L1CacheHint {
+    NO_ALLOCATE,
+    EVICT_FIRST,
+    EVICT_NORMAL,
+    EVICT_LAST
+};
+
+enum class L2PrefetchHint {
+    B64,
+    B128,
+    B256
+};
+
+template<
+    typename T,
+    L1CacheHint l1_cache_hint,
+    L2PrefetchHint l2_prefetch_hint
+>
+__device__ __forceinline__
+T load_128b_from_gmem(const void* addr) {
+    static_assert(sizeof(T) == 128/8);
+    int4 ret;
+
+    #define EXEC(L1_HINT_STR, L2_HINT_STR) { \
+        asm volatile("ld.global.nc.L1::" L1_HINT_STR ".L2::" L2_HINT_STR ".v4.s32 {%0, %1, %2, %3}, [%4];" \
+            : "=r"(ret.x), "=r"(ret.y), "=r"(ret.z), "=r"(ret.w) \
+            : "l"(addr)); \
+    }
+
+    #define DISPATCH_L2(L1_HINT_STR) { \
+        if constexpr(l2_prefetch_hint == L2PrefetchHint::B64) \
+            EXEC(L1_HINT_STR, "64B") \
+        else if constexpr(l2_prefetch_hint == L2PrefetchHint::B128) \
+            EXEC(L1_HINT_STR, "128B") \
+        else if constexpr(l2_prefetch_hint == L2PrefetchHint::B256) \
+            EXEC(L1_HINT_STR, "256B") \
+    }
+
+    if constexpr(l1_cache_hint == L1CacheHint::NO_ALLOCATE)
+        DISPATCH_L2("no_allocate")
+    else if constexpr(l1_cache_hint == L1CacheHint::EVICT_FIRST)
+        DISPATCH_L2("evict_first")
+    else if constexpr(l1_cache_hint == L1CacheHint::EVICT_NORMAL)
+        DISPATCH_L2("evict_normal")
+    else if constexpr(l1_cache_hint == L1CacheHint::EVICT_LAST)
+        DISPATCH_L2("evict_last")
+
+    #undef EXEC
+    #undef DISPATCH_L2
+    return *reinterpret_cast<T*>(&ret);
+}
+
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
@@ -231,6 +318,190 @@ __forceinline__ __device__ void copy(TiledCopy tiled_copy, Tensor<Engine0, Layou
             cute::clear(D(_, m, _));
         }
     }
+}
+
+template <bool Is_even_MN=true, bool Clear_OOB_MN=false,
+          typename TiledCopy0, typename TiledCopy1,
+          typename Engine0, typename Layout0, typename Engine1, typename Layout1,
+          typename Engine2, typename Layout2, typename Engine3, typename Layout3,
+          typename Engine4, typename Layout4, typename Engine5, typename Layout5,
+          typename Engine6, typename Layout6, typename Engine7, typename Layout7>
+__forceinline__ __device__ void g2r_dequant_r2s(
+                        TiledCopy0 tiled_copy_nope, TiledCopy1 tiled_copy_rope,
+                        Tensor<Engine0, Layout0> &tKgK_nope,  // (16, 2, 8)
+                        Tensor<Engine1, Layout1> &tKgK_rope,  // (16, 2, 2), in fp8
+                        Tensor<Engine2, Layout2> &gK_nope_scale,  // (kBlockN, 4 * kHeadDimV / groupSize)
+                        Tensor<Engine3, Layout3> &tKrK_nope,  // (16, 2, 8)
+                        Tensor<Engine4, Layout4> &tKrK_rope,  // (16, 2, 2), in fp8
+                        float4* scales,  // (2)
+                        Tensor<Engine5, Layout5> &sK,  // (kBlockN, kHeadDim)
+                        Tensor<Engine6, Layout6> const &identity_MN_nope, Tensor<Engine7, Layout7> const &identity_MN_rope,
+                        int64_t offset_k, int tidx_in_wrapgroup, const int max_MN=0) {
+    tKgK_nope.data() = tKgK_nope.data() + offset_k;
+    tKgK_rope.data() = tKgK_rope.data() + offset_k;
+    gK_nope_scale.data() = gK_nope_scale.data() + offset_k;
+    int lane_idx = tidx_in_wrapgroup % 32;
+
+    // g2r
+    #pragma unroll
+    for (int m = 0; m < size<1>(tKgK_nope); ++m) {
+        if (Is_even_MN || get<0>(identity_MN_nope(0, m, 0)) < max_MN) {
+            cute::copy(tiled_copy_nope, tKgK_nope(_, m, _), tKrK_nope(_, m, _));
+            scales[m] = load_128b_from_gmem<float4, L1CacheHint::EVICT_LAST, L2PrefetchHint::B128>(
+                &gK_nope_scale(32 * m + tidx_in_wrapgroup / 32 * 8 + tidx_in_wrapgroup % 8, 0));
+        } else {
+            cute::clear(tKrK_nope(_, m, _));
+            scales[m] = make_float4(0.0, 0.0, 0.0, 0.0);
+        }
+    }
+    // g2r
+    #pragma unroll
+    for (int m = 0; m < size<1>(tKgK_rope); ++m) {
+        if (Is_even_MN || get<0>(identity_MN_rope(0, m, 0)) < max_MN) {
+            cute::copy(tiled_copy_rope, tKgK_rope(_, m, _), tKrK_rope(_, m, _));
+        } else {
+            cute::clear(tKrK_rope(_, m, _));
+        }
+    }
+
+    // dequant + r2s
+    #pragma unroll
+    for (int m = 0; m < size<1>(tKrK_nope); ++m) {
+        #pragma unroll
+        for (int k = 0; k < size<2>(tKrK_nope); ++k) {
+            fp8x16 cur_fp8x16 = *(reinterpret_cast<fp8x16*>(tKrK_nope(_, m, k).data()));
+            float scale = k < 4 ? (k < 2 ? scales[m].x : scales[m].y) : (k < 6 ? scales[m].z : scales[m].w);
+            auto dequant_and_save_bf16x8 = [&](const fp8x8 &data, int offset) {
+                bf16x8 cur_bf16x8 = cvt_fp8x8_bf16x8(data, scale);
+                int smem_m = 32 * m + tidx_in_wrapgroup / 32 * 8 + tidx_in_wrapgroup % 8;
+                int smem_k = k * 64 + lane_idx / 8 * 16 + offset;
+                *(reinterpret_cast<__int128_t*>(&sK(smem_m, smem_k))) = *(__int128_t*)&cur_bf16x8;
+            };
+            dequant_and_save_bf16x8(cur_fp8x16.lo, 0);
+            dequant_and_save_bf16x8(cur_fp8x16.hi, 8);
+        }
+    }
+    // r2s
+    #pragma unroll
+    for (int m = 0; m < size<1>(tKrK_rope); ++m) {
+        #pragma unroll
+        for (int k = 0; k < size<2>(tKrK_rope); ++k) {
+            int smem_m = 32 * m + tidx_in_wrapgroup / 32 * 8 + tidx_in_wrapgroup % 8;
+            int smem_k = 512 + k * 32 + lane_idx / 8 * 8;
+            uint128_t cur_uint128 = *(reinterpret_cast<uint128_t*>(tKrK_rope(_, m, k).data()));
+            *(reinterpret_cast<uint128_t*>(&sK(smem_m, smem_k))) = cur_uint128;
+        }
+    }
+
+    tKgK_nope.data() = tKgK_nope.data() + -offset_k;
+    gK_nope_scale.data() = gK_nope_scale.data() + -offset_k;
+    tKgK_rope.data() = tKgK_rope.data() + -offset_k;
+}
+
+template <bool Is_even_MN=true, bool Clear_OOB_MN=false,
+          typename TiledCopy0, typename TiledCopy1,
+          typename Engine0, typename Layout0, typename Engine1, typename Layout1,
+          typename Engine2, typename Layout2, typename Engine3, typename Layout3,
+          typename Engine4, typename Layout4, typename Engine5, typename Layout5,
+          typename Engine6, typename Layout6, typename Engine7, typename Layout7>
+__forceinline__ __device__ void g2r(
+                        TiledCopy0 tiled_copy_nope, TiledCopy1 tiled_copy_rope,
+                        Tensor<Engine0, Layout0> &tKgK_nope,  // (16, 2, 8)
+                        Tensor<Engine1, Layout1> &tKgK_rope,  // (16, 2, 2), in fp8
+                        Tensor<Engine2, Layout2> &gK_nope_scale,  // (kBlockN, 4 * kHeadDimV / groupSize)
+                        Tensor<Engine3, Layout3> &tKrK_nope,  // (16, 2, 8)
+                        Tensor<Engine4, Layout4> &tKrK_rope,  // (16, 2, 2), in fp8
+                        float4* scales,  // (2)
+                        Tensor<Engine5, Layout5> &sK,  // (kBlockN, kHeadDim)
+                        Tensor<Engine6, Layout6> const &identity_MN_nope, Tensor<Engine7, Layout7> const &identity_MN_rope,
+                        int64_t offset_k, int tidx_in_wrapgroup, const int max_MN=0) {
+    tKgK_nope.data() = tKgK_nope.data() + offset_k;
+    tKgK_rope.data() = tKgK_rope.data() + offset_k;
+    gK_nope_scale.data() = gK_nope_scale.data() + offset_k;
+    int lane_idx = tidx_in_wrapgroup % 32;
+
+    // g2r
+    #pragma unroll
+    for (int m = 0; m < size<1>(tKgK_nope); ++m) {
+        if (Is_even_MN || get<0>(identity_MN_nope(0, m, 0)) < max_MN) {
+            cute::copy(tiled_copy_nope, tKgK_nope(_, m, _), tKrK_nope(_, m, _));
+        } else {
+            cute::clear(tKrK_nope(_, m, _));
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < size<1>(tKgK_rope); ++m) {
+        if (Is_even_MN || get<0>(identity_MN_rope(0, m, 0)) < max_MN) {
+            cute::copy(tiled_copy_rope, tKgK_rope(_, m, _), tKrK_rope(_, m, _));
+        } else {
+            cute::clear(tKrK_rope(_, m, _));
+        }
+    }
+}
+
+template <bool Is_even_MN=true, bool Clear_OOB_MN=false,
+          typename TiledCopy0, typename TiledCopy1,
+          typename Engine0, typename Layout0, typename Engine1, typename Layout1,
+          typename Engine2, typename Layout2, typename Engine3, typename Layout3,
+          typename Engine4, typename Layout4, typename Engine5, typename Layout5,
+          typename Engine6, typename Layout6, typename Engine7, typename Layout7>
+__forceinline__ __device__ void dequant_r2s(
+                        TiledCopy0 tiled_copy_nope, TiledCopy1 tiled_copy_rope,
+                        Tensor<Engine0, Layout0> &tKgK_nope,  // (16, 2, 8)
+                        Tensor<Engine1, Layout1> &tKgK_rope,  // (16, 2, 2), in fp8
+                        Tensor<Engine2, Layout2> &gK_nope_scale,  // (kBlockN, 4 * kHeadDimV / groupSize)
+                        Tensor<Engine3, Layout3> &tKrK_nope,  // (16, 2, 8)
+                        Tensor<Engine4, Layout4> &tKrK_rope,  // (16, 2, 2), in fp8
+                        float4* scales,  // (2)
+                        Tensor<Engine5, Layout5> &sK,  // (kBlockN, kHeadDim)
+                        Tensor<Engine6, Layout6> const &identity_MN_nope, Tensor<Engine7, Layout7> const &identity_MN_rope,
+                        int64_t offset_k, int tidx_in_wrapgroup, const int max_MN=0) {
+    int lane_idx = tidx_in_wrapgroup % 32;
+
+    // scale g2r
+    // put it here will be faster
+    #pragma unroll
+    for (int m = 0; m < size<1>(tKgK_nope); ++m) {
+        if (Is_even_MN || get<0>(identity_MN_nope(0, m, 0)) < max_MN) {
+            scales[m] = load_128b_from_gmem<float4, L1CacheHint::EVICT_LAST, L2PrefetchHint::B128>(
+                &gK_nope_scale(32 * m + tidx_in_wrapgroup / 32 * 8 + tidx_in_wrapgroup % 8, 0));
+        } else {
+            scales[m] = make_float4(0.0, 0.0, 0.0, 0.0);
+        }
+    }
+
+    // dequant + r2s
+    #pragma unroll
+    for (int m = 0; m < size<1>(tKrK_nope); ++m) {
+        #pragma unroll
+        for (int k = 0; k < size<2>(tKrK_nope); ++k) {
+            fp8x16 cur_fp8x16 = *(reinterpret_cast<fp8x16*>(tKrK_nope(_, m, k).data()));
+            float scale = k < 4 ? (k < 2 ? scales[m].x : scales[m].y) : (k < 6 ? scales[m].z : scales[m].w);
+            auto dequant_and_save_bf16x8 = [&](const fp8x8 &data, int offset) {
+                bf16x8 cur_bf16x8 = cvt_fp8x8_bf16x8(data, scale);
+                int smem_m = 32 * m + tidx_in_wrapgroup / 32 * 8 + tidx_in_wrapgroup % 8;
+                int smem_k = k * 64 + lane_idx / 8 * 16 + offset;
+                *(reinterpret_cast<__int128_t*>(&sK(smem_m, smem_k))) = *(__int128_t*)&cur_bf16x8;
+            };
+            dequant_and_save_bf16x8(cur_fp8x16.lo, 0);
+            dequant_and_save_bf16x8(cur_fp8x16.hi, 8);
+        }
+    }
+    // r2s
+    #pragma unroll
+    for (int m = 0; m < size<1>(tKrK_rope); ++m) {
+        #pragma unroll
+        for (int k = 0; k < size<2>(tKrK_rope); ++k) {
+            int smem_m = 32 * m + tidx_in_wrapgroup / 32 * 8 + tidx_in_wrapgroup % 8;
+            int smem_k = 512 + k * 32 + lane_idx / 8 * 8;
+            uint128_t cur_uint128 = *(reinterpret_cast<uint128_t*>(tKrK_rope(_, m, k).data()));
+            *(reinterpret_cast<uint128_t*>(&sK(smem_m, smem_k))) = cur_uint128;
+        }
+    }
+
+    tKgK_nope.data() = tKgK_nope.data() + -offset_k;
+    gK_nope_scale.data() = gK_nope_scale.data() + -offset_k;
+    tKgK_rope.data() = tKgK_rope.data() + -offset_k;
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////

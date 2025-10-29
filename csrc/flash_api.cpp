@@ -60,7 +60,7 @@ get_mla_metadata(
 std::vector<at::Tensor>
 mha_fwd_kvcache_mla(
     at::Tensor &q,                               // batch_size x seqlen_q x num_heads x head_size
-    const at::Tensor &kcache,                    // num_blocks x page_block_size x num_heads_k x head_size
+    const at::Tensor &kcache,                    // num_blocks x page_block_size x num_heads_k x head_size (when is_fp8 is False) or num_blocks x page_block_size x num_heads_k x 656 (when is_fp8 is True)
     std::optional<const at::Tensor> &vcache_,    // num_blocks x page_block_size x num_heads_k x head_size_v
     const int head_size_v,
     const at::Tensor &seqlens_k,                 // batch_size
@@ -68,7 +68,8 @@ mha_fwd_kvcache_mla(
     const float softmax_scale,
     bool is_causal,
     const at::Tensor &tile_scheduler_metadata,   // num_sm_parts x TileSchedulerMetaDataSize
-    const at::Tensor &num_splits                 // batch_size + 1
+    const at::Tensor &num_splits,                // batch_size + 1
+    const bool &is_fp8
 ) {
     auto dprops = at::cuda::getCurrentDeviceProperties();
     bool is_sm90 = dprops->major == 9 && dprops->minor == 0;
@@ -77,7 +78,9 @@ mha_fwd_kvcache_mla(
     at::Tensor vcache = vcache_.has_value() ? vcache_.value() : kcache;
 
     auto q_dtype = q.dtype();
-    TORCH_CHECK(kcache.dtype() == q_dtype, "query and key must have the same dtype");
+    if (!is_fp8) {
+        TORCH_CHECK(kcache.dtype() == q_dtype, "query and key must have the same dtype");
+    }
 
     CHECK_DEVICE(q); CHECK_DEVICE(kcache); CHECK_DEVICE(vcache);
 
@@ -114,7 +117,11 @@ mha_fwd_kvcache_mla(
 
     int head_size_k = head_size;
     CHECK_SHAPE(q, batch_size, seqlen_q, num_heads, head_size);
-    CHECK_SHAPE(kcache, num_blocks, page_block_size, num_heads_k, head_size_k);
+    if (is_fp8) {
+        CHECK_SHAPE(kcache, num_blocks, page_block_size, num_heads_k, 656);
+    } else {
+        CHECK_SHAPE(kcache, num_blocks, page_block_size, num_heads_k, head_size_k);
+    }
     if (vcache_.has_value()) { CHECK_SHAPE(vcache, num_blocks, page_block_size, num_heads_k, head_size_v); }
     CHECK_SHAPE(block_table, batch_size, max_num_blocks_per_seq);
 
@@ -187,11 +194,19 @@ mha_fwd_kvcache_mla(
     TORCH_CHECK(head_size == 576);
 
     if (q_dtype == torch::kBFloat16) {
-        run_mha_fwd_splitkv_mla<cutlass::bfloat16_t, 576>(params, stream);
+        if (is_fp8) {
+            run_mha_fwd_splitkv_mla_quant<cutlass::bfloat16_t, 576>(params, stream);
+        } else {
+            run_mha_fwd_splitkv_mla<cutlass::bfloat16_t, 576>(params, stream);
+        }
     }
     #ifndef FLASH_MLA_DISABLE_FP16
     else if (q_dtype == torch::kHalf) {
-        run_mha_fwd_splitkv_mla<cutlass::half_t, 576>(params, stream);
+        if (is_fp8) {
+            TORCH_CHECK(false, "Dense FP8 MLA only supports BFloat16");
+        } else {
+            run_mha_fwd_splitkv_mla<cutlass::half_t, 576>(params, stream);
+        }
     }
     #endif
     else {
