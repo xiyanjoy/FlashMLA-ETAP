@@ -393,6 +393,7 @@ __forceinline__ __device__ void compute_attn_1rowblock_splitkv_mla(const Flash_f
             __syncthreads();
 
             Tensor tSrS = partition_fragment_C(tiled_mma, Shape<Int<kBlockN>, Int<kBlockM>>{});  // ((MMA=4, X), MMA_M, MMA_N=1)
+            cutlass::arch::fence_view_async_shared();
             flash::gemm</*zero_init=*/true, /*wg_wait=*/0>(tiled_mma, tSrK, tSrQ, tSrS);
 
             const bool is_masking_step = masking_step > 0;
@@ -425,13 +426,13 @@ __forceinline__ __device__ void compute_attn_1rowblock_splitkv_mla(const Flash_f
             Tensor rP = flash::convert_type<Element>(tSrS);
             cute::copy(rP, mtPsP); // we need to find max in shared memory, because we transpose the p matrix
             cute::copy(scale_o, tScale_osScale_o);
-            cutlass::arch::fence_view_async_shared();
 
             cutlass::arch::NamedBarrier::arrive(kNThreadsC, static_cast<int>(NamedBarriers::SReady));
 
             flash::rescale_o(tOrO, scale_o);
 
             Tensor tSrP = thr_mma_o.partition_fragment_B(sPP);
+            cutlass::arch::fence_view_async_shared();
             flash::gemm</*zero_init=*/false, /*wg_wait=*/0>(tiled_mma_o, tOrVt, tSrP, tOrO);
 
             // Double buffer for sK
@@ -511,6 +512,8 @@ __forceinline__ __device__ void compute_attn_1rowblock_splitkv_mla(const Flash_f
             cur_block_table = __ldg(&block_table[n_block - 1]);
         }
 
+        cute::cp_async_fence();
+        flash::cp_async_wait<0>();
 #pragma unroll 1
         for (; n_block >= n_block_min; --n_block) {
             __syncthreads();
@@ -538,6 +541,7 @@ __forceinline__ __device__ void compute_attn_1rowblock_splitkv_mla(const Flash_f
             flash::rescale_o(tOrO, scale_o);
 
             Tensor tSrP = thr_mma_o.partition_fragment_B(sPP);
+            cutlass::arch::fence_view_async_shared();
             flash::gemm</*zero_init=*/false, /*wg_wait=*/0>(tiled_mma_o, tOrVt, tSrP, tOrO);
 
             if (n_block - 1 >= n_block_min) {
@@ -568,13 +572,14 @@ __forceinline__ __device__ void compute_attn_1rowblock_splitkv_mla(const Flash_f
         for (; n_block >= n_block_min; --n_block) {
             __syncthreads();
         }
-        return;
     }
 
-    if (NoSplit)
-        store<Kernel_traits, false>(params, bidb, bidh, m_block, n_split_idx, shared_storage, tOrO, softmax);
-    else
-        store<Kernel_traits, true>(params, bidb, bidh, m_block, n_split_idx, shared_storage, tOrO, softmax);
+    if (warp_group_idx == 0 || warp_group_idx == 1) {
+        if (NoSplit)
+            store<Kernel_traits, false>(params, bidb, bidh, m_block, n_split_idx, shared_storage, tOrO, softmax);
+        else
+            store<Kernel_traits, true>(params, bidb, bidh, m_block, n_split_idx, shared_storage, tOrO, softmax);
+    }
 }
 
 template<typename Kernel_traits, bool Is_causal, typename SharedStorage>
