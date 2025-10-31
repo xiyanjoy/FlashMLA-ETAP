@@ -346,7 +346,12 @@ __forceinline__ __device__ void g2r_dequant_r2s(
     #pragma unroll
     for (int m = 0; m < size<1>(tKgK_nope); ++m) {
         if (Is_even_MN || get<0>(identity_MN_nope(0, m, 0)) < max_MN) {
-            cute::copy(tiled_copy_nope, tKgK_nope(_, m, _), tKrK_nope(_, m, _));
+            #pragma unroll
+            for (int k = 0; k < size<2>(tKgK_nope); ++k) {
+                *(reinterpret_cast<fp8x16*>(tKrK_nope(_, m, k).data())) = load_128b_from_gmem<fp8x16, L1CacheHint::EVICT_LAST, L2PrefetchHint::B256>(
+                    reinterpret_cast<void*>(tKgK_nope(_, m, k).data().get())
+                );
+            }
         } else {
             cute::clear(tKrK_nope(_, m, _));
         }
@@ -354,7 +359,12 @@ __forceinline__ __device__ void g2r_dequant_r2s(
     #pragma unroll
     for (int m = 0; m < size<1>(tKgK_rope); ++m) {
         if (Is_even_MN || get<0>(identity_MN_rope(0, m, 0)) < max_MN) {
-            cute::copy(tiled_copy_rope, tKgK_rope(_, m, _), tKrK_rope(_, m, _));
+            #pragma unroll
+            for (int k = 0; k < size<2>(tKgK_rope); ++k) {
+                *(reinterpret_cast<fp8x16*>(tKrK_rope(_, m, k).data())) = load_128b_from_gmem<fp8x16, L1CacheHint::EVICT_LAST, L2PrefetchHint::B128>(
+                    reinterpret_cast<void*>(tKgK_rope(_, m, k).data().get())
+                );
+            }
         } else {
             cute::clear(tKrK_rope(_, m, _));
         }
