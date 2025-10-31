@@ -4,6 +4,7 @@
 #include <cutlass/cutlass.h>
 #include <cutlass/array.h>
 #include <cutlass/numeric_types.h>
+#include <cutlass/arch/reg_reconfig.h>
 
 using namespace cute;
 
@@ -253,11 +254,10 @@ __forceinline__ __device__ void store(const Flash_fwd_mla_params &params, const 
     Tensor taccOrOaccum = smem_thr_copy_Oaccum.retile_S(rO);        // ((Atom,AtomNum), MMA_M, MMA_N)
     Tensor taccOsOaccum = smem_thr_copy_Oaccum.partition_D(sOaccumTranspose);     // ((Atom,AtomNum),PIPE_M,PIPE_N)
 
-    __syncthreads();
-
     // HERE
     // How to transpose the result?
     cute::copy(smem_tiled_copy_Oaccum, taccOrOaccum, taccOsOaccum);
+    __syncthreads();
 
     for(int idx = tidx; idx < size(sOaccum); idx += kNThreadsC) {
         int i = idx / kBlockM;
@@ -284,7 +284,7 @@ __forceinline__ __device__ void store(const Flash_fwd_mla_params &params, const 
     Tensor tOsOaccum = gmem_thr_copy_Oaccum.partition_S(sOaccum);        // ((Atom,AtomNum),ATOM_M,ATOM_N)
     Tensor tOgOaccum = gmem_thr_copy_Oaccum.partition_D(gOaccum);
 
-    __syncthreads();
+    // __syncthreads();
 
     if (tidx >= kNThreadsS) { return; }
 
@@ -366,6 +366,7 @@ __forceinline__ __device__ void compute_attn_1rowblock_splitkv_mla(const Flash_f
 
     int warp_group_idx = cutlass::canonical_warp_group_idx();
     if (warp_group_idx == 0) {
+        cutlass::arch::warpgroup_reg_alloc<192>();
         typename Kernel_traits::TiledMma tiled_mma;
         auto thr_mma = tiled_mma.get_thread_slice(tidx);
         // Tensor tSrQ = thr_mma.partition_fragment_A(sQ);                           // (MMA,MMA_M,MMA_K)
@@ -444,9 +445,15 @@ __forceinline__ __device__ void compute_attn_1rowblock_splitkv_mla(const Flash_f
         cute::copy(softmax.row_max, tRow_maxsRow_max);
         cute::copy(softmax.row_sum, tRow_sumsRow_sum);
         cutlass::arch::NamedBarrier::arrive(kNThreadsC, static_cast<int>(NamedBarriers::SoftmaxReady));
+
+        if (NoSplit)
+            store<Kernel_traits, false>(params, bidb, bidh, m_block, n_split_idx, shared_storage, tOrO, softmax);
+        else
+            store<Kernel_traits, true>(params, bidb, bidh, m_block, n_split_idx, shared_storage, tOrO, softmax);
+
     } else if (warp_group_idx == 1) {
+        cutlass::arch::warpgroup_reg_dealloc<160>();
         const int *block_table = params.block_table + bidb * params.block_table_batch_stride;
-        int cur_block_table = __ldg(&block_table[n_block]);
 
         const index_t row_offset_q = bidb * params.q_batch_stride + m_block * kBlockM * params.q_row_stride + bidh * params.q_head_stride;
         Tensor gQ = make_tensor(make_gmem_ptr(reinterpret_cast<Element *>(params.q_ptr) + row_offset_q),
@@ -463,6 +470,45 @@ __forceinline__ __device__ void compute_attn_1rowblock_splitkv_mla(const Flash_f
         // We don't need to clear the sQ smem tiles since we'll only write out the valid outputs
         flash::copy</*Is_even_MN=*/false, /*Is_even_K=*/true>(gmem_tiled_copy_Q, tQgQ, tQsQ, tQcQ, tQpQ,
                                                               params.seqlen_q - m_block * kBlockM);
+
+        if (n_block % 2 == 1) {
+            // Double buffer for sK
+            constexpr int sK_offset = size(sK);
+            tOrVt.data() = tOrVt.data() + sK_offset / 8;
+        }
+
+#pragma unroll 1
+        for (; n_block >= n_block_min; --n_block) {
+            __syncthreads();
+
+            cutlass::arch::NamedBarrier::sync(kNThreadsC, static_cast<int>(NamedBarriers::SReady));
+
+            Tensor scale_o = make_tensor<float>(Shape<_4>{});
+            cute::copy(tScale_osScale_o, scale_o);
+            flash::rescale_o(tOrO, scale_o);
+
+            Tensor tSrP = thr_mma_o.partition_fragment_B(sPP);
+            cutlass::arch::fence_view_async_shared();
+            flash::gemm</*zero_init=*/false, /*wg_wait=*/0>(tiled_mma_o, tOrVt, tSrP, tOrO);
+
+            // Double buffer for sK
+            const int sK_offset = n_block % 2 == 0 ? size(sK) : -size(sK);
+            tOrVt.data() = tOrVt.data() + sK_offset / 8;
+        }
+
+        cutlass::arch::NamedBarrier::sync(kNThreadsC, static_cast<int>(NamedBarriers::SoftmaxReady));
+        cute::copy(tRow_maxsRow_max, softmax.row_max);
+        cute::copy(tRow_sumsRow_sum, softmax.row_sum);
+
+        if (NoSplit)
+            store<Kernel_traits, false>(params, bidb, bidh, m_block, n_split_idx, shared_storage, tOrO, softmax);
+        else
+            store<Kernel_traits, true>(params, bidb, bidh, m_block, n_split_idx, shared_storage, tOrO, softmax);
+
+    } else {
+        cutlass::arch::warpgroup_reg_dealloc<152>();
+        const int *block_table = params.block_table + bidb * params.block_table_batch_stride;
+        int cur_block_table = __ldg(&block_table[n_block]);
 
         const index_t row_offset_k = (bidh / params.h_h_k_ratio) * params.k_head_stride;
         Tensor gK_nope = make_tensor(make_gmem_ptr(reinterpret_cast<ElementK *>(params.k_ptr) + row_offset_k),
@@ -524,7 +570,7 @@ __forceinline__ __device__ void compute_attn_1rowblock_splitkv_mla(const Flash_f
                 sK.data() = sK.data() + sK_offset;
 
                 const index_t offset_k = cur_block_table * params.k_batch_stride;
-                g2r</*Is_even_MN=*/true>(
+                g2r_dequant_r2s</*Is_even_MN=*/true>(
                     gmem_nope_tiled_copy_K, gmem_rope_tiled_copy_K,
                     tKgK_nope, tKgK_rope, gK_nope_scale,
                     tKrK_nope, tKrK_rope,
@@ -533,52 +579,17 @@ __forceinline__ __device__ void compute_attn_1rowblock_splitkv_mla(const Flash_f
                     tKcK_nope, tKcK_rope,
                     offset_k, tidx_in_wrapgroup);
             }
-
-            cutlass::arch::NamedBarrier::sync(kNThreadsC, static_cast<int>(NamedBarriers::SReady));
-
-            Tensor scale_o = make_tensor<float>(Shape<_4>{});
-            cute::copy(tScale_osScale_o, scale_o);
-            flash::rescale_o(tOrO, scale_o);
-
-            Tensor tSrP = thr_mma_o.partition_fragment_B(sPP);
-            cutlass::arch::fence_view_async_shared();
-            flash::gemm</*zero_init=*/false, /*wg_wait=*/0>(tiled_mma_o, tOrVt, tSrP, tOrO);
-
-            if (n_block - 1 >= n_block_min) {
-                const index_t offset_k = cur_block_table * params.k_batch_stride;
-                dequant_r2s</*Is_even_MN=*/true>(
-                    gmem_nope_tiled_copy_K, gmem_rope_tiled_copy_K,
-                    tKgK_nope, tKgK_rope, gK_nope_scale,
-                    tKrK_nope, tKrK_rope,
-                    scales,
-                    sK,
-                    tKcK_nope, tKcK_rope,
-                    offset_k, tidx_in_wrapgroup);
-            }
-
-            // Double buffer for sK
-            const int sK_offset = n_block % 2 == 0 ? size(sK) : -size(sK);
-            tOrVt.data() = tOrVt.data() + sK_offset / 8;
 
             if (n_block - 2 >= n_block_min) {
                 cur_block_table = __ldg(&block_table[n_block - 2]);
             }
         }
 
-        cutlass::arch::NamedBarrier::sync(kNThreadsC, static_cast<int>(NamedBarriers::SoftmaxReady));
-        cute::copy(tRow_maxsRow_max, softmax.row_max);
-        cute::copy(tRow_sumsRow_sum, softmax.row_sum);
-    } else {
-        for (; n_block >= n_block_min; --n_block) {
-            __syncthreads();
-        }
-    }
-
-    if (warp_group_idx == 0 || warp_group_idx == 1) {
-        if (NoSplit)
-            store<Kernel_traits, false>(params, bidb, bidh, m_block, n_split_idx, shared_storage, tOrO, softmax);
-        else
-            store<Kernel_traits, true>(params, bidb, bidh, m_block, n_split_idx, shared_storage, tOrO, softmax);
+        __syncthreads();
+        // __syncthreads();
+        __syncthreads();
+        __syncthreads();
+        // __syncthreads();
     }
 }
 

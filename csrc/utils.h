@@ -347,20 +347,28 @@ __forceinline__ __device__ void g2r_dequant_r2s(
     for (int m = 0; m < size<1>(tKgK_nope); ++m) {
         if (Is_even_MN || get<0>(identity_MN_nope(0, m, 0)) < max_MN) {
             cute::copy(tiled_copy_nope, tKgK_nope(_, m, _), tKrK_nope(_, m, _));
-            scales[m] = load_128b_from_gmem<float4, L1CacheHint::EVICT_LAST, L2PrefetchHint::B128>(
-                &gK_nope_scale(32 * m + tidx_in_wrapgroup / 32 * 8 + tidx_in_wrapgroup % 8, 0));
         } else {
             cute::clear(tKrK_nope(_, m, _));
-            scales[m] = make_float4(0.0, 0.0, 0.0, 0.0);
         }
     }
-    // g2r
     #pragma unroll
     for (int m = 0; m < size<1>(tKgK_rope); ++m) {
         if (Is_even_MN || get<0>(identity_MN_rope(0, m, 0)) < max_MN) {
             cute::copy(tiled_copy_rope, tKgK_rope(_, m, _), tKrK_rope(_, m, _));
         } else {
             cute::clear(tKrK_rope(_, m, _));
+        }
+    }
+
+    // scale g2r
+    // put it here will be faster
+    #pragma unroll
+    for (int m = 0; m < size<1>(tKgK_nope); ++m) {
+        if (Is_even_MN || get<0>(identity_MN_nope(0, m, 0)) < max_MN) {
+            scales[m] = load_128b_from_gmem<float4, L1CacheHint::EVICT_LAST, L2PrefetchHint::B128>(
+                &gK_nope_scale(32 * m + tidx_in_wrapgroup / 32 * 8 + tidx_in_wrapgroup % 8, 0));
+        } else {
+            scales[m] = make_float4(0.0, 0.0, 0.0, 0.0);
         }
     }
 
