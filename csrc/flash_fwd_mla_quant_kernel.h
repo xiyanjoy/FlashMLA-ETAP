@@ -250,11 +250,11 @@ __forceinline__ __device__ void store(const Flash_fwd_mla_params &params, const 
     Tensor taccOrOaccum = smem_thr_copy_Oaccum.retile_S(rO);        // ((Atom,AtomNum), MMA_M, MMA_N)
     Tensor taccOsOaccum = smem_thr_copy_Oaccum.partition_D(sOaccumTranspose);     // ((Atom,AtomNum),PIPE_M,PIPE_N)
 
-    __syncthreads();
-
     // HERE
     // How to transpose the result?
     cute::copy(smem_tiled_copy_Oaccum, taccOrOaccum, taccOsOaccum);
+
+    __syncthreads();
 
     for(int idx = tidx; idx < size(sOaccum); idx += kNThreads) {
         int i = idx / kBlockM;
@@ -507,6 +507,8 @@ __forceinline__ __device__ void compute_attn_1rowblock_splitkv_mla(const Flash_f
             cur_block_table = __ldg(&block_table[n_block - 1]);
         }
 
+        cute::cp_async_fence();
+        flash::cp_async_wait<0>();
 #pragma unroll 1
         for (; n_block >= n_block_min; --n_block) {
             __syncthreads();
