@@ -269,7 +269,9 @@ def test_flash_mla(t: TestParam):
         achieved_gBps = memory_volume_B / time_usage / 1e9
 
         # print(f"{time_usage * 1000:.3f} ms, {achieved_tflops:.0f} TFLOPS, {achieved_gBps:.0f} GB/s")
-        print(f"| {t.s_q} | {t.h_q} | {t.s_k} | {t.b} | {time_usage * 1e6:.3f} us | {achieved_tflops:.0f} TFLOPS | {achieved_gBps:.0f} GB/s |")
+        print(
+            f"| {t.s_q} | {t.h_q} | {t.s_k} | {t.b} | {time_usage * 1e6:.3f} us | {achieved_tflops:.0f} TFLOPS | {achieved_gBps:.0f} GB/s |",
+            flush=True)
 
 
 def main(torch_dtype):
@@ -277,36 +279,6 @@ def main(torch_dtype):
     torch.set_default_dtype(torch_dtype)
     torch.set_default_device(device)
     torch.cuda.set_device(device)
-
-    # correctness_cases = [
-    #     TestParam(b, s_q, s_k, is_varlen, is_causal, is_fp8, topk, test_performance=False)
-    #     for b in [1, 2, 6, 64]
-    #     for s_q in [1, 2, 4]
-    #     for s_k in [20, 140, 4096]
-    #     for is_varlen in [False, True]
-    #     for is_causal in [False, True]
-    #     for (is_fp8, topk) in [
-    #         (False, None),
-    #         (True, 128),
-    #         (True, 2048)
-    #     ]
-    #     if not (is_causal and topk is not None)
-    # ]
-
-    # corner_cases = [
-    #     # Cases where all topk indices are invalid
-    #     TestParam(128, 2, 4096, is_varlen=True, is_causal=False, is_fp8=True, topk=topk, test_performance=False, is_all_indices_invalid=True)
-    #     for topk in [128, 2048, 4096]
-    # ] + [
-    #     # Cases where some kv cache have zero length
-    #     TestParam(128, 2, 4096, is_varlen=True, is_causal=is_causal, is_fp8=is_fp8, topk=topk, test_performance=False, have_zero_seqlen_k=True)
-    #     for (is_causal, is_fp8, topk) in [
-    #         (False, False, None),
-    #         (True, False, None),
-    #         (False, True, 128),
-    #         (False, True, 2048),
-    #     ]
-    # ]
 
     performance_cases = [
         TestParam(b, s_q, s_k, is_varlen=True, is_causal=is_causal, is_fp8=is_fp8, topk=topk, test_performance=True, h_q=h_q)
@@ -318,9 +290,9 @@ def main(torch_dtype):
             (True, True, None),
         ]
         for h_q in [8]
-        for s_q in [1, ]
+        for s_q in [1, 2,]
         for s_k in [2048, 4096, 8192, 16384, 32768, 65536]
-        for b in [1, 64]
+        for b in [1, 4, 8, 16]
     ]
 
     testcases = performance_cases
@@ -330,8 +302,8 @@ def main(torch_dtype):
     if cc_major == 10:
         testcases = [t for t in testcases if (t.is_fp8 and t.topk is not None)]
 
-    print("| s_q | h_q |  s_k  | b |    time   |     throughput      |      bw    |")
-    print("|-----|-----|-------|---|-----------|---------------------|------------|")
+    print("| s_q | h_q |  s_k  | b |    time   |     throughput      |      bw    |", flush=True)
+    print("|-----|-----|-------|---|-----------|---------------------|------------|", flush=True)
     for testcase in testcases:
         test_flash_mla(testcase)
 
