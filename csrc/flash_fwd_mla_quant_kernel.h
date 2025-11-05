@@ -536,7 +536,7 @@ __forceinline__ __device__ void compute_attn_1rowblock_splitkv_mla(const Flash_f
             flash::rescale_o(tOrO, scale_o);
 
             Tensor tSrP = thr_mma_o.partition_fragment_B(sPP);
-            flash::gemm</*zero_init=*/false, /*wg_wait=*/0>(tiled_mma_o, tOrVt, tSrP, tOrO);
+            flash::gemm</*zero_init=*/false, /*wg_wait=*/-1>(tiled_mma_o, tOrVt, tSrP, tOrO);
 
             if (n_block - 1 >= n_block_min) {
                 const index_t offset_k = cur_block_table * params.k_batch_stride;
@@ -549,7 +549,8 @@ __forceinline__ __device__ void compute_attn_1rowblock_splitkv_mla(const Flash_f
                     tKcK_nope, tKcK_rope,
                     offset_k, tidx_in_wrapgroup);
             }
-
+            warpgroup_wait<0>();
+            warpgroup_fence_operand(tOrO);
             // Double buffer for sK
             const int sK_offset = n_block % 2 == 0 ? size(sK) : -size(sK);
             tOrVt.data() = tOrVt.data() + sK_offset / 8;
